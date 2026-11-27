@@ -20,7 +20,14 @@ use vpnhotspotd::shared::protocol::{
     daemon_error_report_with_details, neighbour_monitor_update_frame, IoResultReportExt,
 };
 
-const KNOWN_NEIGHBOUR_STATE_BITS: u16 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40 | 0x80;
+const KNOWN_NEIGHBOUR_STATE_BITS: u16 = libc::NUD_INCOMPLETE
+    | libc::NUD_REACHABLE
+    | libc::NUD_STALE
+    | libc::NUD_DELAY
+    | libc::NUD_PROBE
+    | libc::NUD_FAILED
+    | libc::NUD_NOARP
+    | libc::NUD_PERMANENT;
 const EVENT_GROUPS: [MulticastGroup; 2] = [MulticastGroup::Neigh, MulticastGroup::Link];
 
 pub(crate) async fn dump(
@@ -52,44 +59,109 @@ pub(crate) async fn run(
         .with_report_context("neighbour.events.netlink")?;
     let mut request =
         netlink::RequestConnection::new().with_report_context("neighbour.request.netlink")?;
-    let mut topology = netlink::bridge_topology(&mut request).await?;
-    send_update(
-        &sender,
-        call_id,
-        dump(&mut request, call_id)
-            .await?
-            .into_iter()
-            .map(|neighbour| daemon::NeighbourDelta {
-                delta: Some(daemon::neighbour_delta::Delta::Upsert(neighbour)),
-            }),
-        Some(topology.clone()),
-    )?;
+    let (mut topology, neighbours) = read_snapshot(&mut request, call_id).await?;
+    send_replacement(&sender, call_id, neighbours, &topology)?;
+    // Set by an event overrun until a replacement subscription and a fresh dump both succeed.
+    let mut resync_pending = false;
+    // Whether the pending resync already reported a failure; retries after each event would
+    // otherwise report a persistent failure once per neighbour event.
+    let mut resync_reported = false;
 
     loop {
+        if resync_pending {
+            // The kernel reports ENOBUFS before notifications already queued on the old socket,
+            // and those are older than any new dump, so the replacement subscription is opened
+            // before the dump and both are committed together. On failure the old subscription
+            // keeps feeding deltas and the resync is retried after the next event, because ending
+            // the call would freeze the app's view.
+            let staged = async {
+                let replacement = netlink::EventConnection::new(&EVENT_GROUPS)
+                    .with_report_context("neighbour.events.resubscribe")?;
+                Ok::<_, io::Error>((replacement, read_snapshot(&mut request, call_id).await?))
+            }
+            .await;
+            match staged {
+                Ok((replacement, (next, neighbours))) => {
+                    send_replacement(&sender, call_id, neighbours, &next)?;
+                    events = replacement;
+                    topology = next;
+                    resync_pending = false;
+                    resync_reported = false;
+                }
+                Err(e) if !resync_reported => {
+                    report::io("neighbour.resync", e);
+                    resync_reported = true;
+                }
+                // This failure episode was already reported.
+                Err(_) => {}
+            }
+        }
         let message = select! {
             _ = cancel.cancelled() => return Ok(()),
             event = events.next() => event.with_report_context("neighbour.events")?,
         };
         match message {
-            message @ (RouteNetlinkMessage::NewNeighbour(_)
-            | RouteNetlinkMessage::DelNeighbour(_)) => {
+            netlink::Event::Overrun => resync_pending = true,
+            netlink::Event::Message(
+                message @ (RouteNetlinkMessage::NewNeighbour(_)
+                | RouteNetlinkMessage::DelNeighbour(_)),
+            ) => {
                 if let Some(delta) = neighbour_from_event(call_id, &mut request, message).await {
-                    send_update(&sender, call_id, std::iter::once(delta), None)?;
+                    send_update(&sender, call_id, std::iter::once(delta), None, false)?;
                 }
             }
-            RouteNetlinkMessage::NewLink(_) | RouteNetlinkMessage::DelLink(_) => {
-                match netlink::bridge_topology(&mut request).await {
-                    Ok(next) if next != topology => {
-                        send_update(&sender, call_id, std::iter::empty(), Some(next.clone()))?;
-                        topology = next;
-                    }
-                    Ok(_) => {}
-                    Err(e) => report::io("neighbour.bridge_topology", e),
+            netlink::Event::Message(
+                RouteNetlinkMessage::NewLink(_) | RouteNetlinkMessage::DelLink(_),
+            ) => match netlink::bridge_topology(&mut request).await {
+                Ok(next) if next != topology => {
+                    send_update(
+                        &sender,
+                        call_id,
+                        std::iter::empty(),
+                        Some(next.clone()),
+                        false,
+                    )?;
+                    topology = next;
                 }
-            }
-            _ => {}
+                Ok(_) => {}
+                Err(e) => report::io("neighbour.bridge_topology", e),
+            },
+            netlink::Event::Message(_) => {}
         }
     }
+}
+
+/// Reads a full neighbour dump and bridge topology. The monitor takes one when it starts and
+/// another after an event overrun, because events lost on a full receive buffer may include
+/// deletes.
+async fn read_snapshot(
+    request: &mut netlink::RequestConnection,
+    call_id: u64,
+) -> io::Result<(daemon::LinkTopologySnapshot, Vec<daemon::Neighbour>)> {
+    Ok((
+        netlink::bridge_topology(request).await?,
+        dump(request, call_id).await?,
+    ))
+}
+
+/// Sends a snapshot from [`read_snapshot`] that replaces every neighbour reported earlier.
+fn send_replacement(
+    sender: &ControllerSender,
+    call_id: u64,
+    neighbours: Vec<daemon::Neighbour>,
+    topology: &daemon::LinkTopologySnapshot,
+) -> io::Result<()> {
+    send_update(
+        sender,
+        call_id,
+        neighbours
+            .into_iter()
+            .map(|neighbour| daemon::NeighbourDelta {
+                delta: Some(daemon::neighbour_delta::Delta::Upsert(neighbour)),
+            }),
+        Some(topology.clone()),
+        true,
+    )
 }
 
 fn send_update(
@@ -97,8 +169,14 @@ fn send_update(
     call_id: u64,
     deltas: impl IntoIterator<Item = daemon::NeighbourDelta>,
     topology: Option<daemon::LinkTopologySnapshot>,
+    replace_neighbours: bool,
 ) -> io::Result<()> {
-    if sender.send_frame(neighbour_monitor_update_frame(call_id, deltas, topology)) {
+    if sender.send_frame(neighbour_monitor_update_frame(
+        call_id,
+        deltas,
+        topology,
+        replace_neighbours,
+    )) {
         Ok(())
     } else {
         Err(io::Error::new(

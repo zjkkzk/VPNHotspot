@@ -19,7 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenu
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
@@ -76,6 +76,7 @@ import be.mygod.vpnhotspot.root.Dump
 import be.mygod.vpnhotspot.root.RootManager
 import be.mygod.vpnhotspot.root.daemon.MasqueradeMode
 import be.mygod.vpnhotspot.ui.theme.VpnHotspotPreviewSurface
+import be.mygod.vpnhotspot.ui.theme.tonalOutlinedTextFieldColors
 import be.mygod.vpnhotspot.util.Services
 import be.mygod.vpnhotspot.util.UnblockCentral
 import be.mygod.vpnhotspot.util.allInterfaceNames
@@ -432,7 +433,6 @@ private fun <T> ListPreferenceRow(
 }
 
 @Composable
-@OptIn(ExperimentalMaterial3Api::class)
 private fun TextPreferenceRow(
     @DrawableRes icon: Int,
     @StringRes title: Int,
@@ -494,7 +494,7 @@ private fun TextPreferenceRow(
                                     modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.SecondaryEditable),
                                 )
                             },
-                            colors = OutlinedTextFieldDefaults.tonalColors(),
+                            colors = tonalOutlinedTextFieldColors(),
                             shape = OutlinedTextFieldDefaults.roundedShape,
                             singleLine = true,
                         )
