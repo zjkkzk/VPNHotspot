@@ -24,7 +24,8 @@ bookkeeping:
 - one NAT66 ICMP dispatcher shared by NAT66 sessions and bound to the
   app-owned NFQUEUE number `30000`;
 - one NAT66 UDP reply-socket registry shared by all MAC listeners and sessions,
-  using the process's immutable daemon reply mark;
+  using the process's immutable daemon reply mark, including the raw reply
+  fallback socket while any reply source needs it;
 - a session map keyed by the start-session call ID;
 - one process-wide upstream-interface aggregate for optional IPsec probes;
 - one optional neighbour monitor;
@@ -37,8 +38,9 @@ connection for the session lifetime; one-shot commands open their own.
 When the kernel drops notifications because an event socket's receive buffer is
 full, the receive fails with `ENOBUFS` and netlink-proto delivers a synthetic
 `NLMSG_OVERRUN`. Consumers treat it as a change of unknown scope, because the lost
-notifications are gone. The downstream IPv4 wait and the RA loop already re-query
-on any event, and the neighbour monitor sends a replacing snapshot (see below).
+notifications are gone. The downstream IPv4 wait, the RA loop, and routing's
+phone-address following already re-query on any event, and the neighbour
+monitor sends a replacing snapshot (see below).
 
 The daemon does not listen for arbitrary clients. The app-side controller owns
 the listening socket and accepts only a peer whose Unix socket credentials have
@@ -109,7 +111,13 @@ constructs the session in this order:
 4. Transfer the startup request connection into routing beside its applied
    mutation ledger and reconcile the staged DNS and NAT66 capabilities. Routing
    applies each mutation best effort and reports setup failures without rolling
-   back unrelated successful mutations.
+   back unrelated successful mutations. When the config requests NAT66, routing
+   first subscribes to IPv6-address notifications and dumps the phone's
+   addresses for its
+   [phone address returns](routing.md#nat66-phone-address-returns). Either
+   failure is a structured nonfatal. A failed subscription leaves those returns
+   out; a failed dump starts from an empty set that the next notification
+   refills.
 5. Publish only capabilities whose daemon resource and routing rule both
    committed. Staged per-MAC resources whose routing rules failed are cancelled
    before the ACK. If clients are present and routing commits no NAT66 TCP or
@@ -152,6 +160,9 @@ downstream interface is immutable; replacing it is rejected because routing and
 session ownership are keyed to that interface. Replacement is ordered through
 the session-control command loop, so it cannot interleave with traffic-counter
 reads or session stop. It reuses routing's session-owned request connection.
+The same loop also waits for routing's IPv6-address notifications and refreshes
+the phone address returns between commands, so a refresh never interleaves with
+replacement or stop either.
 
 Inside that ordered replacement, the session holds its config mutex as a commit
 gate for DNS and NAT66 readers:
@@ -168,9 +179,25 @@ the matching interception state.
 
 Client changes are MAC-scoped. Replacement stages DNS and NAT66 resources for
 new MAC/protocol capabilities, reconciles routing, publishes only committed
-capabilities, and cancels removed or uncommitted per-MAC resources. Before a MAC
-or counter source is removed, the session exposes its final daemon-owned
-counters through the next traffic-counter read.
+capabilities, and cancels removed or uncommitted per-MAC resources. When a MAC
+or counter source is removed, the session keeps its daemon-owned counters under
+that source's counter generation until a traffic-counter read finds the source
+inactive, as long as the store holding them survives. That read reports them as
+final and ends the generation, and a MAC or capability that counts again after
+it does so under a new generation. A source removed and recreated before the
+next read is still active at that read, so its generation continues; see
+[`traffic.md`](traffic.md#counter-generations).
+
+The NAT66 store does not survive a replacement that stops NAT66 because routing
+committed no NAT66 TCP/UDP capability for the next non-empty client set. That
+happens when the replacement removes the last client with a committed NAT66
+TCP/UDP capability while the remaining clients still have none. The stopped
+store takes its unread counts with it: the removed clients' final NAT66
+counters, and the ICMP Echo counts of remaining clients that never had a
+committed listener. Kotlin reads counters before every replacement that removes
+a client, so the loss is what NAT66 counted between Kotlin's read before the
+replacement and the daemon applying it. Those are separate steps, including the
+replacement's IPC round trip, and nothing bounds the interval between them.
 
 When the next client set is empty, replacement publishes no NAT66 routing
 capabilities. Existing NAT66 runtime state may stay alive only to preserve
@@ -202,7 +229,7 @@ per-listener DNS anchors release their reply-socket leases during this teardown.
 An overlapping detached DNS task retains its own lease, so session stop or
 replacement cannot close its reply socket prematurely. The process-wide
 registry removes and closes an exact source bind when its last lease is
-released.
+released, and closes the raw reply fallback socket when no source uses it.
 
 When the control connection closes, the daemon cancels active calls, waits for
 call tasks, stops the neighbour monitor, stops all sessions without extra
