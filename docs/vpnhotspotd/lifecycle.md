@@ -98,6 +98,7 @@ constructs the session in this order:
 
 1. Open a temporary link/IPv4 event connection and the request connection that
    will ultimately belong to routing, then wait for a downstream IPv4 address.
+   If the downstream holds more than one IPv4 address, the start fails at once with the terminal `downstream.ipv4` error listing them in its `addresses` detail, rather than guessing which address serves clients or waiting for one to go away.
 2. Start the DNS runtime bound to that downstream IPv4 address. TCP and UDP
    listener setup is staged per MAC and protocol as independent best-effort
    capabilities.
@@ -128,13 +129,10 @@ Downstream IPv4 discovery is still required before a session can be established.
 After that point, DNS, NAT66, and routing setup failures remove only the
 affected MAC/protocol capability or mutation from the best-effort setup result.
 
-After the session is installed, Rust publishes a session-control handle and
-sends an event ACK. Read, replace, and stop operations enqueue commands through
-that handle; the start-session task owns the session runtime and processes those
-commands in order. When cancelled normally, it removes the control handle from
-the slot, drains already queued commands, stops the session runtimes, removes the
-session from daemon state, and releases any same-downstream start waiting behind
-that teardown.
+After the session is installed, Rust publishes a session-control handle and sends an event ACK.
+Read, replace, and stop operations enqueue commands through that handle; the start-session task owns the session runtime and processes those commands in order.
+The same task also wakes when a DNS or NAT66 listener loop ends on a terminal error, and it releases that listener and reconciles routing in the same order as commands (see [DNS](dns.md) and [NAT66](nat66.md#tcp)).
+When cancelled normally, it removes the control handle from the slot, drains already queued commands, stops the session runtimes, removes the session from daemon state, and releases any same-downstream start waiting behind that teardown.
 
 After the ACK, the daemon updates process-wide IPsec tracking for each active
 session's upstream interface names and upstream generation. The tracked upstream
@@ -264,6 +262,12 @@ multicast-only neighbour/link event connection plus a separate request
 connection, sends an initial neighbour dump and bridge topology snapshot, then
 streams deltas until cancellation. Stopping drops both connections. Link events
 refresh bridge topology only when it changes.
+
+The monitor drops neighbour entries in `NUD_NOARP` state or with interface index 0 before resolving their interface name, in both the dump and the event path, so they never cost a lookup or produce a report.
+A dump names the remaining entries from a link dump read just before the neighbour dump, and an index missing from that map becomes `if<N>` without a report.
+Each remaining event entry has its interface name resolved with a link request on the request connection.
+A missing link falls back to `if<N>`, and any other lookup failure reports a structured nonfatal (`neighbour.link_name`, with the ifindex) and uses the same fallback.
+An empty `NDA_LLADDR`, which the kernel sends for a valid entry on a device without hardware addresses, is treated as no hardware address without a report, while any other length except 6 bytes still reports a structured nonfatal (`neighbour.lladdr`).
 
 The initial dump is sent with `replace_neighbours` set, so the app replaces its
 neighbour map rather than merging into it. After an event overrun the monitor
