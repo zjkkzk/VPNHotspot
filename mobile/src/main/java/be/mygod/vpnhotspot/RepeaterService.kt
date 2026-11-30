@@ -49,6 +49,7 @@ import be.mygod.vpnhotspot.util.TileServiceDismissHandle
 import be.mygod.vpnhotspot.util.UnblockCentral
 import be.mygod.vpnhotspot.util.broadcastReceiver
 import be.mygod.vpnhotspot.util.ensureReceiverUnregistered
+import be.mygod.vpnhotspot.util.findCause
 import be.mygod.vpnhotspot.util.getRootCause
 import be.mygod.vpnhotspot.util.intentFilter
 import be.mygod.vpnhotspot.util.readableMessage
@@ -355,13 +356,28 @@ class RepeaterService : Service(), CoroutineScope {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         launch { BootReceiver.startIfEnabled() }
         lastStartId = startId
-        if (channel == null) return START_NOT_STICKY.also { stopSelf() }
-        if (destroyed || live) return START_NOT_STICKY
-        // claim the foreground slot synchronously: startForegroundService requires startForeground() promptly, and a
-        // previous lifespan may still be tearing down. Re-show the current group so a duplicate start — which
-        // startSession() coalesces — doesn't blank the active interface/client count from the shared notification
-        // until the next P2P broadcast. startSession() then launches (or coalesces into) the lifespan.
+        // ActivityThread forgets a service before its onDestroy and delivers no start to one it forgot, so this only
+        // keeps a destroyed service from posting the shared notification again, which would outlive it
+        // https://android.googlesource.com/platform/frameworks/base/+/android-10.0.0_r1/core/java/android/app/ActivityThread.java#4078
+        // https://android.googlesource.com/platform/frameworks/base/+/android-10.0.0_r1/core/java/android/app/ActivityThread.java#4112
+        // https://android.googlesource.com/platform/frameworks/base/+/android-17.0.0_r1/core/java/android/app/ActivityThread.java#5804
+        // https://android.googlesource.com/platform/frameworks/base/+/android-17.0.0_r1/core/java/android/app/ActivityThread.java#5840
+        if (destroyed) return START_NOT_STICKY
+        // claim the foreground slot synchronously, before any other return: startForegroundService requires
+        // startForeground() promptly, even from a start that stops right away, and a previous lifespan may still be
+        // tearing down. Re-show the current group so a duplicate start — which the live check below coalesces —
+        // doesn't blank the active interface/client count from the shared notification until the next P2P broadcast.
+        // A start that gets past both checks then launches the lifespan.
         showNotification(group.value)
+        if (channel == null) {
+            dismissIfApplicable()
+            SmartSnackbar.make(R.string.repeater_failure_disconnected).show()
+            // give the slot back right away, as stopSelf() leaves the service up while it is still bound
+            ServiceNotification.stopForeground(this)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (live) return START_NOT_STICKY
         val predecessor = session
         val job = launch(start = CoroutineStart.LAZY) {
             val self = coroutineContext.job
@@ -750,15 +766,19 @@ class RepeaterService : Service(), CoroutineScope {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        val expected = e.cause is SupplicantP2pIface.Hidl12UnsupportedException ||
-                                e.cause is SupplicantP2pIface.P2pInterfaceUnavailableException
+                        val rootCause = e.getRootCause()
+                        val expected = rootCause is SupplicantP2pIface.Hidl12UnsupportedException ||
+                                rootCause is SupplicantP2pIface.P2pInterfaceUnavailableException
+                        val addGroupFailure = e.findCause<RepeaterCommands.AddGroupException>()
                         try {
                             createFrameworkGroup(channel, null) // possibly HIDL <1.2, start default group instead
                         } catch (fallback: StartFailure) {
+                            addGroupFailure?.fallback = fallback.reason.toString()
                             // The reproduced AIDL path reports this mode conflict as generic FAILURE_UNKNOWN; require
                             // the framework's independent BUSY result so unrelated generic failures remain reportable.
+                            // HIDL statuses arrive in the same shape; see SupplicantP2pIface.requireSuccess.
                             val incompatibleMode = fallback.reason == WifiP2pManager.BUSY && (expected ||
-                                    (e.getRootCause() as? ServiceSpecificException)?.errorCode ==
+                                    (rootCause as? ServiceSpecificException)?.errorCode ==
                                     SupplicantStatusCode.FAILURE_UNKNOWN)
                             if (incompatibleMode) {
                                 Timber.i("Supplicant group creation unavailable; framework fallback rejected as busy")
@@ -776,6 +796,7 @@ class RepeaterService : Service(), CoroutineScope {
                             fallback.addSuppressed(e)
                             throw fallback
                         }
+                        addGroupFailure?.fallback = "created"
                         if (!expected) Timber.w(e)
                         SmartSnackbar.make(e).show()
                     }
